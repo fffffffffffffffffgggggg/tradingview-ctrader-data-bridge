@@ -1,0 +1,291 @@
+//@version=6
+indicator(title="Multi Anchored VWAP (3x) + Bands", shorttitle="VWAP x3 Bands", overlay=true)
+
+// =============================================================================
+// MULTI-ANCHORED VWAP WITH DYNAMIC EXCURSION BANDS
+// =============================================================================
+// This indicator plots three independently anchored VWAPs.
+//
+// The bands are not standard-deviation bands. For each VWAP, the script tracks
+// price excursions away from the VWAP. An excursion begins after price touches
+// the VWAP and ends when price touches it again. The widest completed excursion
+// in the current anchor period becomes the primary band distance.
+//
+// Extended bands use the same distance multiplied by the user-defined
+// "Extended Band Multiplier".
+//
+// =============================================================================
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Inputs
+// ─────────────────────────────────────────────────────────────────────────────
+priceSource = input.source(hlc3, "Source")
+
+vwap1Anchor = input.string(
+     "Session",
+     "VWAP 1 Anchor",
+     options=["Session", "Week", "Month", "Quarter", "Year", "Decade", "Century", "Earnings", "Dividends", "Splits"]
+)
+
+vwap2Anchor = input.string(
+     "Week",
+     "VWAP 2 Anchor",
+     options=["Session", "Week", "Month", "Quarter", "Year", "Decade", "Century", "Earnings", "Dividends", "Splits"]
+)
+
+vwap3Anchor = input.string(
+     "Month",
+     "VWAP 3 Anchor",
+     options=["Session", "Week", "Month", "Quarter", "Year", "Decade", "Century", "Earnings", "Dividends", "Splits"]
+)
+
+extendedBandMultiplier = input.float(2.0, "Extended Band Multiplier", minval=1.0)
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Anchor-period detection
+// ─────────────────────────────────────────────────────────────────────────────
+// Returns true when a new selected anchor period begins.
+//
+// Time-based anchors use timeframe.change(). Event-based anchors request the
+// relevant corporate event series and reset whenever a new value appears.
+isNewAnchorPeriod(_anchorType) =>
+    switch _anchorType
+        "Earnings" =>
+            actualEarnings = request.earnings(
+                 syminfo.tickerid,
+                 earnings.actual,
+                 barmerge.gaps_on,
+                 barmerge.lookahead_on,
+                 ignore_invalid_symbol=true
+            )
+            standardizedEarnings = request.earnings(
+                 syminfo.tickerid,
+                 earnings.standardized,
+                 barmerge.gaps_on,
+                 barmerge.lookahead_on,
+                 ignore_invalid_symbol=true
+            )
+            not na(actualEarnings) or not na(standardizedEarnings)
+
+        "Dividends" =>
+            grossDividend = request.dividends(
+                 syminfo.tickerid,
+                 dividends.gross,
+                 barmerge.gaps_on,
+                 barmerge.lookahead_on,
+                 ignore_invalid_symbol=true
+            )
+            not na(grossDividend)
+
+        "Splits" =>
+            splitDenominator = request.splits(
+                 syminfo.tickerid,
+                 splits.denominator,
+                 barmerge.gaps_on,
+                 barmerge.lookahead_on,
+                 ignore_invalid_symbol=true
+            )
+            not na(splitDenominator)
+
+        "Session" => timeframe.change("D")
+        "Week"    => timeframe.change("W")
+        "Month"   => timeframe.change("M")
+        "Quarter" => timeframe.change("3M")
+        "Year"    => timeframe.change("12M")
+        "Decade"  => timeframe.change("12M") and year % 10 == 0
+        "Century" => timeframe.change("12M") and year % 100 == 0
+        => false
+
+
+// Ensures that a time-based VWAP starts on the first available chart bar, even
+// when that bar is not naturally the first bar of its day, week, month, etc.
+//
+// Event-based anchors are excluded because they should begin only when their
+// selected corporate event actually occurs.
+initializeAnchorOnFirstBar(_isNewPeriod, _anchorType) =>
+    isEventBasedAnchor =
+         _anchorType == "Earnings" or
+         _anchorType == "Dividends" or
+         _anchorType == "Splits"
+
+    na(priceSource[1]) and not isEventBasedAnchor ? true : _isNewPeriod
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+// VWAP calculations
+// ─────────────────────────────────────────────────────────────────────────────
+vwap1StartsNewPeriod = initializeAnchorOnFirstBar(isNewAnchorPeriod(vwap1Anchor), vwap1Anchor)
+vwap2StartsNewPeriod = initializeAnchorOnFirstBar(isNewAnchorPeriod(vwap2Anchor), vwap2Anchor)
+vwap3StartsNewPeriod = initializeAnchorOnFirstBar(isNewAnchorPeriod(vwap3Anchor), vwap3Anchor)
+
+// ta.vwap() returns the VWAP plus optional upper and lower standard-deviation
+// bands. This script only uses the VWAP value because its own bands are based
+// on completed price excursions instead.
+[vwap1, _, _] = ta.vwap(priceSource, vwap1StartsNewPeriod, 1)
+[vwap2, _, _] = ta.vwap(priceSource, vwap2StartsNewPeriod, 1)
+[vwap3, _, _] = ta.vwap(priceSource, vwap3StartsNewPeriod, 1)
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+// VWAP 1 dynamic bands
+// ─────────────────────────────────────────────────────────────────────────────
+// Measure the farthest point of the current candle from VWAP 1. Checking both
+// the high and low captures the candle's maximum absolute distance.
+vwap1BarMaxDistance = math.max(math.abs(high - vwap1), math.abs(low - vwap1))
+
+// A candle counts as touching the VWAP when its range crosses or includes it.
+vwap1Touched = low <= vwap1 and high >= vwap1
+
+// currentExcursionMaxDistance tracks the active move away from the VWAP.
+// largestCompletedExcursion stores the widest excursion completed so far in
+// the current anchor period.
+var float vwap1CurrentExcursionMaxDistance = 0.0
+var float vwap1LargestCompletedExcursion = 0.0
+var bool vwap1ExcursionTrackingActive = false
+
+// A new anchor period resets all VWAP 1 band measurements.
+if vwap1StartsNewPeriod
+    vwap1CurrentExcursionMaxDistance := 0.0
+    vwap1LargestCompletedExcursion := 0.0
+    vwap1ExcursionTrackingActive := false
+
+// A VWAP touch closes the previously tracked excursion, records it if it is the
+// widest one so far, and starts tracking the next excursion.
+if vwap1Touched
+    if vwap1ExcursionTrackingActive
+        vwap1LargestCompletedExcursion := math.max(
+             vwap1LargestCompletedExcursion,
+             vwap1CurrentExcursionMaxDistance
+        )
+
+    vwap1CurrentExcursionMaxDistance := 0.0
+    vwap1ExcursionTrackingActive := true
+
+// Continue updating the maximum distance while excursion tracking is active.
+if vwap1ExcursionTrackingActive
+    vwap1CurrentExcursionMaxDistance := math.max(
+         vwap1CurrentExcursionMaxDistance,
+         vwap1BarMaxDistance
+    )
+
+vwap1UpperBand = vwap1 + vwap1LargestCompletedExcursion
+vwap1LowerBand = vwap1 - vwap1LargestCompletedExcursion
+vwap1UpperExtendedBand = vwap1 + vwap1LargestCompletedExcursion * extendedBandMultiplier
+vwap1LowerExtendedBand = vwap1 - vwap1LargestCompletedExcursion * extendedBandMultiplier
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+// VWAP 2 dynamic bands
+// ─────────────────────────────────────────────────────────────────────────────
+vwap2BarMaxDistance = math.max(math.abs(high - vwap2), math.abs(low - vwap2))
+vwap2Touched = low <= vwap2 and high >= vwap2
+
+var float vwap2CurrentExcursionMaxDistance = 0.0
+var float vwap2LargestCompletedExcursion = 0.0
+var bool vwap2ExcursionTrackingActive = false
+
+if vwap2StartsNewPeriod
+    vwap2CurrentExcursionMaxDistance := 0.0
+    vwap2LargestCompletedExcursion := 0.0
+    vwap2ExcursionTrackingActive := false
+
+if vwap2Touched
+    if vwap2ExcursionTrackingActive
+        vwap2LargestCompletedExcursion := math.max(
+             vwap2LargestCompletedExcursion,
+             vwap2CurrentExcursionMaxDistance
+        )
+
+    vwap2CurrentExcursionMaxDistance := 0.0
+    vwap2ExcursionTrackingActive := true
+
+if vwap2ExcursionTrackingActive
+    vwap2CurrentExcursionMaxDistance := math.max(
+         vwap2CurrentExcursionMaxDistance,
+         vwap2BarMaxDistance
+    )
+
+vwap2UpperBand = vwap2 + vwap2LargestCompletedExcursion
+vwap2LowerBand = vwap2 - vwap2LargestCompletedExcursion
+vwap2UpperExtendedBand = vwap2 + vwap2LargestCompletedExcursion * extendedBandMultiplier
+vwap2LowerExtendedBand = vwap2 - vwap2LargestCompletedExcursion * extendedBandMultiplier
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+// VWAP 3 dynamic bands
+// ─────────────────────────────────────────────────────────────────────────────
+vwap3BarMaxDistance = math.max(math.abs(high - vwap3), math.abs(low - vwap3))
+vwap3Touched = low <= vwap3 and high >= vwap3
+
+var float vwap3CurrentExcursionMaxDistance = 0.0
+var float vwap3LargestCompletedExcursion = 0.0
+var bool vwap3ExcursionTrackingActive = false
+
+if vwap3StartsNewPeriod
+    vwap3CurrentExcursionMaxDistance := 0.0
+    vwap3LargestCompletedExcursion := 0.0
+    vwap3ExcursionTrackingActive := false
+
+if vwap3Touched
+    if vwap3ExcursionTrackingActive
+        vwap3LargestCompletedExcursion := math.max(
+             vwap3LargestCompletedExcursion,
+             vwap3CurrentExcursionMaxDistance
+        )
+
+    vwap3CurrentExcursionMaxDistance := 0.0
+    vwap3ExcursionTrackingActive := true
+
+if vwap3ExcursionTrackingActive
+    vwap3CurrentExcursionMaxDistance := math.max(
+         vwap3CurrentExcursionMaxDistance,
+         vwap3BarMaxDistance
+    )
+
+vwap3UpperBand = vwap3 + vwap3LargestCompletedExcursion
+vwap3LowerBand = vwap3 - vwap3LargestCompletedExcursion
+vwap3UpperExtendedBand = vwap3 + vwap3LargestCompletedExcursion * extendedBandMultiplier
+vwap3LowerExtendedBand = vwap3 - vwap3LargestCompletedExcursion * extendedBandMultiplier
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Trading-session highlight
+// ─────────────────────────────────────────────────────────────────────────────
+// Pine session format: "HHMM-HHMM".
+// The timezone is explicitly set to GMT, so this highlights 08:00–16:30 GMT
+// regardless of the chart's displayed timezone.
+highlightedSession = "0800-1630"
+isInsideHighlightedSession = not na(time(timeframe.period, highlightedSession, "GMT"))
+
+bgcolor(
+     isInsideHighlightedSession ? color.new(color.green, 90) : na,
+     title="London/NY Session"
+)
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Plots
+// ─────────────────────────────────────────────────────────────────────────────
+plot(vwap1, "VWAP 1", color=color.blue, linewidth=2)
+plot(vwap2, "VWAP 2", color=color.orange, linewidth=2)
+plot(vwap3, "VWAP 3", color=color.purple, linewidth=2)
+
+// VWAP 1 bands
+plot(vwap1UpperBand, "VWAP1 Top", color=color.blue)
+plot(vwap1LowerBand, "VWAP1 Bottom", color=color.blue)
+plot(vwap1UpperExtendedBand, "VWAP1 Top x2", color=color.red)
+plot(vwap1LowerExtendedBand, "VWAP1 Bottom x2", color=color.red)
+
+// VWAP 2 bands
+plot(vwap2UpperBand, "VWAP2 Top", color=color.orange)
+plot(vwap2LowerBand, "VWAP2 Bottom", color=color.orange)
+plot(vwap2UpperExtendedBand, "VWAP2 Top x2", color=color.new(color.orange, 0))
+plot(vwap2LowerExtendedBand, "VWAP2 Bottom x2", color=color.new(color.orange, 0))
+
+// VWAP 3 bands
+plot(vwap3UpperBand, "VWAP3 Top", color=color.purple)
+plot(vwap3LowerBand, "VWAP3 Bottom", color=color.purple)
+plot(vwap3UpperExtendedBand, "VWAP3 Top x2", color=color.new(color.purple, 0))
+plot(vwap3LowerExtendedBand, "VWAP3 Bottom x2", color=color.new(color.purple, 0))

@@ -1,0 +1,159 @@
+//@version=6
+indicator("VWAP Export Hub (GER40 + EURUSD)", overlay=false)
+
+//=============================================================================
+// VWAP Export Hub
+//-----------------------------------------------------------------------------
+// This script calculates the same dynamic VWAP bands for GER40 and EURUSD,
+// then exposes every value through plots.
+//
+// The plots are not primarily intended for visual analysis. Their names and
+// current values are read by the external TradingView-to-cTrader data bridge.
+// For that reason, the existing plot titles must remain unchanged.
+//
+// Band logic:
+// 1. VWAP resets at the beginning of each TradingView day.
+// 2. After price first touches VWAP, the script measures each excursion away
+//    from VWAP until price returns.
+// 3. The largest completed excursion becomes the primary band distance.
+// 4. The outer bands use that distance multiplied by the selected multiplier.
+//=============================================================================
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+// USER SETTINGS
+// ─────────────────────────────────────────────────────────────────────────────
+
+extendedBandMultiplier = input.float(
+    2.0,
+    "Band Multiplier",
+    minval=1.0
+)
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+// DYNAMIC VWAP BAND CALCULATION
+// ─────────────────────────────────────────────────────────────────────────────
+
+// Calculates the daily VWAP and its dynamic bands for whichever symbol is
+// currently being evaluated by request.security().
+calculateVwapBands() =>
+    priceSource = hlc3
+    isNewTradingDay = timeframe.change("D")
+
+    // ta.vwap() returns VWAP plus optional upper and lower bands. Only the VWAP
+    // value is needed because this script calculates its own custom bands.
+    [sessionVwap, _, _] = ta.vwap(priceSource, isNewTradingDay, 1)
+
+    // Measure the farthest point of the current candle from VWAP. Using both
+    // the high and low ensures the full candle range is included.
+    barMaxDistanceFromVwap = math.max(
+        math.abs(high - sessionVwap),
+        math.abs(low - sessionVwap)
+    )
+
+    // A candle counts as touching VWAP when its range crosses the VWAP value.
+    isTouchingVwap = low <= sessionVwap and high >= sessionVwap
+
+    // These variables retain their values between candles for each symbol.
+    var float currentExcursionMaxDistance = 0.0
+    var float largestCompletedExcursion = 0.0
+    var bool excursionTrackingActive = false
+
+    // Begin each new TradingView day with no completed excursion history.
+    if isNewTradingDay
+        currentExcursionMaxDistance := 0.0
+        largestCompletedExcursion := 0.0
+        excursionTrackingActive := false
+
+    // A return to VWAP completes the excursion that was being tracked.
+    // Its maximum distance is compared with the largest completed excursion
+    // seen so far during the current day.
+    if isTouchingVwap
+        if excursionTrackingActive
+            largestCompletedExcursion := math.max(
+                largestCompletedExcursion,
+                currentExcursionMaxDistance
+            )
+
+        currentExcursionMaxDistance := 0.0
+        excursionTrackingActive := true
+
+    // Tracking starts only after the first VWAP touch of the day. From then on,
+    // retain the widest distance reached during the active excursion.
+    if excursionTrackingActive
+        currentExcursionMaxDistance := math.max(
+            currentExcursionMaxDistance,
+            barMaxDistanceFromVwap
+        )
+
+    upperBand1 = sessionVwap + largestCompletedExcursion
+    lowerBand1 = sessionVwap - largestCompletedExcursion
+
+    upperBand2 = sessionVwap + largestCompletedExcursion * extendedBandMultiplier
+    lowerBand2 = sessionVwap - largestCompletedExcursion * extendedBandMultiplier
+
+    [sessionVwap, upperBand1, lowerBand1, upperBand2, lowerBand2]
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+// EXPORTED SYMBOLS
+// ─────────────────────────────────────────────────────────────────────────────
+
+// The broker-qualified TradingView symbols used by the external data bridge.
+ger40Symbol = "PEPPERSTONE:GER40"
+euroUsdSymbol = "PEPPERSTONE:EURUSD"
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+// REQUEST BAND VALUES FOR EACH SYMBOL
+// ─────────────────────────────────────────────────────────────────────────────
+
+// request.security() evaluates calculateVwapBands() independently in each
+// symbol's context while using the chart's current timeframe.
+[
+    ger40Vwap,
+    ger40UpperBand1,
+    ger40LowerBand1,
+    ger40UpperBand2,
+    ger40LowerBand2
+] = request.security(
+    ger40Symbol,
+    timeframe.period,
+    calculateVwapBands()
+)
+
+[
+    euroUsdVwap,
+    euroUsdUpperBand1,
+    euroUsdLowerBand1,
+    euroUsdUpperBand2,
+    euroUsdLowerBand2
+] = request.security(
+    euroUsdSymbol,
+    timeframe.period,
+    calculateVwapBands()
+)
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+// EXPORT VALUES THROUGH PLOTS
+// ─────────────────────────────────────────────────────────────────────────────
+
+// IMPORTANT:
+// The external scraper identifies each value by its plot title. Do not rename
+// these titles unless the scraper is updated at the same time.
+
+// GER40 export values
+plot(ger40Vwap,       "GER_VWAP", color=color.blue)
+plot(ger40UpperBand1, "GER_TOP1", color=color.rgb(33, 243, 37))
+plot(ger40LowerBand1, "GER_BOT1", color=color.rgb(33, 243, 54))
+plot(ger40UpperBand2, "GER_TOP2", color=color.rgb(243, 33, 33))
+plot(ger40LowerBand2, "GER_BOT2", color=color.rgb(243, 33, 33))
+
+// EURUSD export values
+plot(euroUsdVwap,       "EUR_VWAP", color=color.rgb(9, 23, 183))
+plot(euroUsdUpperBand1, "EUR_TOP1", color=color.rgb(26, 142, 16))
+plot(euroUsdLowerBand1, "EUR_BOT1", color=color.rgb(18, 151, 44))
+plot(euroUsdUpperBand2, "EUR_TOP2", color=color.rgb(139, 17, 17))
+plot(euroUsdLowerBand2, "EUR_BOT2", color=color.rgb(129, 18, 18))
